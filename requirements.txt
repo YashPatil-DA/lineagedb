@@ -1,0 +1,25 @@
+# SQL RAG System Requirements
+# Python 3.8+
+
+# SQL Parsing
+sqlglot>=20.0.0
+
+# Data handling
+dataclasses-json>=0.6.0
+
+# For future components (comment out if not using yet)
+# Vector database clients
+# pinecone-client>=2.2.0
+# chromadb>=0.4.0
+# qdrant-client>=1.7.0
+
+# Embeddings
+# openai>=1.0.0
+# sentence-transformers>=2.2.0
+
+# Graph database
+# neo4j>=5.0.0
+
+# Testing and development
+pytest>=7.4.0
+pytest-cov>=4.1.0
