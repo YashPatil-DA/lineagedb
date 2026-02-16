@@ -6,8 +6,8 @@ Tracks column transformations and lineage
 
 import sqlglot
 from sqlglot import exp
-from typing import List, Dict, Optional, Set, Any
-from dataclasses import dataclass, asdict
+from typing import List, Dict, Optional, Set, Any, Tuple
+from dataclasses import dataclass, asdict, field
 from enum import Enum
 
 
@@ -48,6 +48,8 @@ class JoinRelationship:
     right_table: str
     join_type: str  # INNER, LEFT, RIGHT, FULL, CROSS
     on_conditions: List[Dict]  # List of join conditions
+    left_table_alias: Optional[str] = None
+    right_table_alias: Optional[str] = None
     
     def to_dict(self) -> Dict:
         """Convert to dictionary"""
@@ -68,6 +70,8 @@ class QueryMetadata:
     order_by_columns: List[str]
     is_cte: bool = False
     cte_name: Optional[str] = None
+    table_aliases: Dict[str, str] = field(default_factory=dict)  # alias -> real table name
+    column_aliases: Dict[str, str] = field(default_factory=dict)  # alias -> expression
     
     def to_dict(self) -> Dict:
         """Convert to dictionary"""
@@ -82,7 +86,9 @@ class QueryMetadata:
             'having_condition': self.having_condition,
             'order_by_columns': self.order_by_columns,
             'is_cte': self.is_cte,
-            'cte_name': self.cte_name
+            'cte_name': self.cte_name,
+            'table_aliases': self.table_aliases,
+            'column_aliases': self.column_aliases
         }
 
 
@@ -94,6 +100,7 @@ class DMLMetadataExtractor:
     def __init__(self):
         self.queries: List[QueryMetadata] = []
         self.cte_definitions: Dict[str, QueryMetadata] = {}
+        self._current_alias_map: Dict[str, str] = {}  # alias -> real table name for current query
     
     def extract_from_ast(self, ast, statement: str) -> Optional[QueryMetadata]:
         """
@@ -144,13 +151,23 @@ class DMLMetadataExtractor:
         if select_ast.args.get('with'):
             self._extract_ctes(select_ast.args['with'])
         
-        # Extract source tables
-        query_meta.source_tables = self._extract_from_tables(select_ast)
+        # Extract source tables + build alias map
+        source_tables, alias_map = self._extract_from_tables(select_ast)
+        query_meta.source_tables = source_tables
+        query_meta.table_aliases = alias_map
+        self._current_alias_map = alias_map
         
-        # Extract column transformations
+        # Extract column transformations (uses alias map for resolution)
         query_meta.column_transformations = self._extract_column_transformations(select_ast)
         
-        # Extract JOIN relationships
+        # Build column aliases from transformations
+        column_aliases = {}
+        for t in query_meta.column_transformations:
+            if t.target_alias:
+                column_aliases[t.target_alias] = t.expression
+        query_meta.column_aliases = column_aliases
+        
+        # Extract JOIN relationships (uses alias map for resolution)
         query_meta.join_relationships = self._extract_joins(select_ast)
         
         # Extract WHERE clause
@@ -201,35 +218,43 @@ class DMLMetadataExtractor:
                     cte_meta.cte_name = cte_name
                     self.cte_definitions[cte_name] = cte_meta
     
-    def _extract_from_tables(self, select_ast: exp.Select) -> List[str]:
+    def _extract_from_tables(self, select_ast: exp.Select) -> Tuple[List[str], Dict[str, str]]:
         """
-        Extract all tables referenced in FROM clause
+        Extract all tables referenced in FROM and JOIN clauses,
+        along with their alias mappings.
         
         Args:
             select_ast: SELECT AST
             
         Returns:
-            List of table names
+            Tuple of (list of real table names, dict of alias -> real table name)
         """
         tables = set()
+        alias_map = {}  # alias -> real_table_name
         
-        # Get FROM clause
-        from_clause = select_ast.args.get('from')
+        # Get FROM clause (use find() for sqlglot v28+ compatibility)
+        from_clause = select_ast.find(exp.From)
         if from_clause:
             for table_expr in from_clause.find_all(exp.Table):
                 table_name = table_expr.name
+                table_alias = table_expr.alias
                 if table_name:
                     tables.add(table_name)
+                    if table_alias:
+                        alias_map[table_alias] = table_name
         
         # Get JOIN clauses
         joins = select_ast.args.get('joins', [])
         for join in joins:
             for table_expr in join.find_all(exp.Table):
                 table_name = table_expr.name
+                table_alias = table_expr.alias
                 if table_name:
                     tables.add(table_name)
+                    if table_alias:
+                        alias_map[table_alias] = table_name
         
-        return list(tables)
+        return list(tables), alias_map
     
     def _extract_column_transformations(self, select_ast: exp.Select) -> List[ColumnTransformation]:
         """
@@ -281,8 +306,11 @@ class DMLMetadataExtractor:
         if isinstance(expr, exp.Column):
             # Direct column reference
             transformation_type = TransformationType.DIRECT
+            raw_table = expr.table if expr.table else None
+            resolved_table = self._current_alias_map.get(raw_table, raw_table) if raw_table else None
             source_columns = [{
-                'table': expr.table if expr.table else None,
+                'table': resolved_table,
+                'table_alias': raw_table,
                 'column': expr.name
             }]
         
@@ -343,19 +371,23 @@ class DMLMetadataExtractor:
     
     def _extract_columns_from_expression(self, expr) -> List[Dict[str, str]]:
         """
-        Extract all column references from an expression
+        Extract all column references from an expression,
+        resolving table aliases to real table names.
         
         Args:
             expr: Expression to analyze
             
         Returns:
-            List of column dictionaries
+            List of column dictionaries with resolved table names
         """
         columns = []
         
         for column in expr.find_all(exp.Column):
+            raw_table = column.table if column.table else None
+            resolved_table = self._current_alias_map.get(raw_table, raw_table) if raw_table else None
             columns.append({
-                'table': column.table if column.table else None,
+                'table': resolved_table,
+                'table_alias': raw_table,
                 'column': column.name
             })
         
@@ -380,9 +412,42 @@ class DMLMetadataExtractor:
         else:
             return "expr"
     
+    def _get_from_table(self, select_ast: exp.Select) -> Optional[str]:
+        """
+        Get the base table name from the FROM clause.
+        
+        Args:
+            select_ast: SELECT AST
+            
+        Returns:
+            Real table name (not alias) or None
+        """
+        from_clause = select_ast.find(exp.From)
+        if from_clause:
+            for table_expr in from_clause.find_all(exp.Table):
+                return table_expr.name
+        return None
+    
+    def _reverse_alias(self, table_name: str) -> Optional[str]:
+        """
+        Find the alias for a given real table name.
+        
+        Args:
+            table_name: Real table name
+            
+        Returns:
+            Alias string or None if no alias exists
+        """
+        for alias, real_name in self._current_alias_map.items():
+            if real_name == table_name:
+                return alias
+        return None
+    
     def _extract_joins(self, select_ast: exp.Select) -> List[JoinRelationship]:
         """
-        Extract JOIN relationships from query
+        Extract JOIN relationships from query.
+        Resolves table aliases to real names and derives left_table
+        from ON conditions rather than blind chaining.
         
         Args:
             select_ast: SELECT AST
@@ -392,53 +457,73 @@ class DMLMetadataExtractor:
         """
         relationships = []
         
-        # Get base table from FROM clause
-        from_clause = select_ast.args.get('from')
-        base_table = None
-        if from_clause:
-            for table_expr in from_clause.find_all(exp.Table):
-                base_table = table_expr.name
-                break
-        
         # Process JOINs
         joins = select_ast.args.get('joins', [])
         for join in joins:
-            join_type = join.side if hasattr(join, 'side') else "INNER"
+            # FIX: Properly derive join type from kind + side
+            join_side = join.side if hasattr(join, 'side') and join.side else ""
+            join_kind = join.kind if hasattr(join, 'kind') and join.kind else ""
             
-            # Get joined table
+            if join_side and join_kind:
+                resolved_join_type = f"{join_side} {join_kind}"
+            elif join_side:
+                resolved_join_type = join_side
+            elif join_kind:
+                resolved_join_type = join_kind
+            else:
+                resolved_join_type = "INNER"
+            
+            # Get joined table name + alias
             joined_table = None
+            joined_alias = None
             for table_expr in join.find_all(exp.Table):
                 joined_table = table_expr.name
+                joined_alias = table_expr.alias
                 break
             
-            # Get ON conditions
+            # Extract ON conditions (aliases are resolved inside)
             on_conditions = []
+            left_table_from_cond = None
             if join.args.get('on'):
                 on_expr = join.args['on']
                 on_conditions = self._extract_join_conditions(on_expr)
+                
+                # FIX: Derive left table from ON condition instead of blind chaining
+                if on_conditions:
+                    cond_left = on_conditions[0].get('left_table')
+                    cond_right = on_conditions[0].get('right_table')
+                    # The left table in the ON condition that is NOT the joined table
+                    if cond_left and cond_left != joined_table:
+                        left_table_from_cond = cond_left
+                    elif cond_right and cond_right != joined_table:
+                        left_table_from_cond = cond_right
             
-            if base_table and joined_table:
+            # Determine left table: prefer ON condition, fallback to FROM table
+            left_table = left_table_from_cond or self._get_from_table(select_ast)
+            left_alias = self._reverse_alias(left_table) if left_table else None
+            
+            if left_table and joined_table:
                 relationships.append(JoinRelationship(
-                    left_table=base_table,
+                    left_table=left_table,
                     right_table=joined_table,
-                    join_type=join_type,
+                    left_table_alias=left_alias,
+                    right_table_alias=joined_alias,
+                    join_type=resolved_join_type,
                     on_conditions=on_conditions
                 ))
-                
-                # Update base table for next join
-                base_table = joined_table
         
         return relationships
     
     def _extract_join_conditions(self, on_expr) -> List[Dict]:
         """
-        Extract join conditions from ON clause
+        Extract join conditions from ON clause,
+        resolving table aliases to real table names.
         
         Args:
             on_expr: ON clause expression
             
         Returns:
-            List of condition dictionaries
+            List of condition dictionaries with resolved table names
         """
         conditions = []
         
@@ -448,10 +533,14 @@ class DMLMetadataExtractor:
             right = eq_expr.right
             
             if isinstance(left, exp.Column) and isinstance(right, exp.Column):
+                left_alias = left.table or None
+                right_alias = right.table or None
                 conditions.append({
-                    'left_table': left.table,
+                    'left_table': self._current_alias_map.get(left_alias, left_alias),
+                    'left_table_alias': left_alias,
                     'left_column': left.name,
-                    'right_table': right.table,
+                    'right_table': self._current_alias_map.get(right_alias, right_alias),
+                    'right_table_alias': right_alias,
                     'right_column': right.name,
                     'operator': '='
                 })
